@@ -25,7 +25,7 @@ final class WindowMonitor {
     // The frontmost app is polled on every tick, all other apps every few ticks.
     private static let pollInterval: TimeInterval = 0.5
     private static let backgroundPollEveryNthTick = 4
-    // After a Space change the window lists need a moment to settle.
+    // After a Space change or a pause the window lists need a moment to settle.
     private static let spaceChangeSettleTime: DispatchTimeInterval = .milliseconds(1500)
     private static let messagingTimeout: Float = 0.25
 
@@ -64,13 +64,35 @@ final class WindowMonitor {
     // treated as closed if it was seen in the same Space before.
     private var spaceEpoch = 0
     private var settleDeadline = DispatchTime.now()
-    private var isPaused = false
+    private var pauseReasons: Set<PauseReason> = []
 
     // Only touched on the main queue.
     private var timer: Timer?
     private var tick = 0
     private var notificationObservers: [NSObjectProtocol] = []
     private var mouseMonitor: Any?
+
+    /// While any of these hold, window lists are unreliable: locking or
+    /// unlocking the screen briefly orders out every app's windows.
+    private enum PauseReason: CaseIterable {
+        case displaysAsleep, sessionInactive, screenLocked, screenSaverRunning
+
+        /// The notifications that begin and end the pause.
+        var notifications: (center: NotificationCenter, begin: Notification.Name, end: Notification.Name) {
+            let workspace = NSWorkspace.shared.notificationCenter
+            let distributed = DistributedNotificationCenter.default()
+            switch self {
+            case .displaysAsleep:
+                return (workspace, NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification)
+            case .sessionInactive:
+                return (workspace, NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification)
+            case .screenLocked:
+                return (distributed, Notification.Name("com.apple.screenIsLocked"), Notification.Name("com.apple.screenIsUnlocked"))
+            case .screenSaverRunning:
+                return (distributed, Notification.Name("com.apple.screensaver.didstart"), Notification.Name("com.apple.screensaver.didstop"))
+            }
+        }
+    }
 
     private init() {}
 
@@ -85,10 +107,14 @@ final class WindowMonitor {
             notificationObservers.append(workspaceCenter.addObserver(forName: name, object: nil, queue: .main, using: handler))
         }
         observe(NSWorkspace.activeSpaceDidChangeNotification) { [weak self] _ in self?.spaceDidChange() }
-        observe(NSWorkspace.screensDidWakeNotification) { [weak self] _ in self?.setPaused(false) }
-        observe(NSWorkspace.sessionDidBecomeActiveNotification) { [weak self] _ in self?.setPaused(false) }
-        observe(NSWorkspace.screensDidSleepNotification) { [weak self] _ in self?.setPaused(true) }
-        observe(NSWorkspace.sessionDidResignActiveNotification) { [weak self] _ in self?.setPaused(true) }
+        for reason in PauseReason.allCases {
+            let (center, begin, end) = reason.notifications
+            for (name, paused) in [(begin, true), (end, false)] {
+                notificationObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    self?.setPaused(paused, reason)
+                })
+            }
+        }
         observe(NSWorkspace.didDeactivateApplicationNotification) { [weak self] notification in
             // An app that just lost focus may have closed its last window.
             if let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
@@ -117,6 +143,8 @@ final class WindowMonitor {
     /// Re-reads the window list of an app and reports on the main queue whether
     /// it still has any window, either in the AX window list (including other
     /// Spaces it was seen on) or visible on screen according to the WindowServer.
+    /// While paused or settling it reports yes: a window counted as closed just
+    /// before a pause or Space change was reported may not have been closed.
     func hasWindows(processIdentifier: pid_t, completion: @escaping (Bool) -> Void) {
         guard let application = NSRunningApplication(processIdentifier: processIdentifier) else {
             completion(false)
@@ -125,6 +153,10 @@ final class WindowMonitor {
         let snapshot = ApplicationSnapshot(processIdentifier: processIdentifier, isHidden: application.isHidden)
         let orderedIn = WindowMonitor.orderedInWindowIdentifiers()
         queue.async {
+            if self.isPaused || self.isSettling {
+                DispatchQueue.main.async { completion(true) }
+                return
+            }
             let onScreen = WindowMonitor.onScreenWindows()
             let knownWindowCount = self.update(snapshot, orderedIn: orderedIn, onScreen: onScreen)
             // If the window list can't be read, assume the app still has windows.
@@ -215,7 +247,7 @@ final class WindowMonitor {
         }
 
         let epoch = spaceEpoch
-        let isSettling = DispatchTime.now() < settleDeadline
+        let isSettling = self.isSettling
         // Hidden apps can report an empty window list; never treat that as closing.
         let keepMissingWindows = isSettling || snapshot.isHidden
 
@@ -263,23 +295,37 @@ final class WindowMonitor {
     }
 
     private func spaceDidChange() {
-        let settleDeadline = DispatchTime.now() + WindowMonitor.spaceChangeSettleTime
+        queue.async { self.beginSettling() }
+    }
+
+    private func setPaused(_ paused: Bool, _ reason: PauseReason) {
         queue.async {
-            self.spaceEpoch += 1
-            self.settleDeadline = settleDeadline
+            if paused {
+                self.pauseReasons.insert(reason)
+            } else {
+                self.pauseReasons.remove(reason)
+            }
+            // The current Space may have changed meanwhile.
+            self.beginSettling()
         }
     }
 
-    private func setPaused(_ paused: Bool) {
-        let settleDeadline = DispatchTime.now() + WindowMonitor.spaceChangeSettleTime
-        queue.async {
-            self.isPaused = paused
-            if !paused {
-                // The current Space may have changed while the screen was off.
-                self.spaceEpoch += 1
-                self.settleDeadline = settleDeadline
-            }
-        }
+    /// Starts a new Space epoch and gives the window lists time to settle.
+    private func beginSettling() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        spaceEpoch += 1
+        settleDeadline = DispatchTime.now() + WindowMonitor.spaceChangeSettleTime
+    }
+
+    private var isSettling: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return DispatchTime.now() < settleDeadline
+    }
+
+    /// Also true once the screen is locked but before the notification arrives.
+    private var isPaused: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return !pauseReasons.isEmpty || WindowMonitor.isScreenLocked()
     }
 
     // MARK: - Close button clicks
@@ -454,6 +500,11 @@ final class WindowMonitor {
             }
         }
         return result
+    }
+
+    private static func isScreenLocked() -> Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["CGSSessionScreenIsLocked"] as? Bool == true
     }
 
     private static func isStageManagerEnabled() -> Bool {
