@@ -322,17 +322,29 @@ final class WindowMonitor {
             && application.processIdentifier != ProcessInfo.processInfo.processIdentifier
     }
 
+    /// The app's AX windows. Safari and ChatGPT sometimes list their own
+    /// application element there; tracked as a window, it has no window number
+    /// and is never destroyed, so it would keep the app from quitting.
     private static func windows(of applicationElement: AXUIElement) -> [AXUIElement]? {
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(applicationElement, kAXWindowsAttribute as CFString, &value)
         switch error {
         case .success:
-            return value as? [AXUIElement] ?? []
+            return (value as? [AXUIElement] ?? []).filter { !isApplication($0) }
         case .noValue:
             return []
         default:
             return nil
         }
+    }
+
+    /// Only a role read as application counts: reading the role of a real
+    /// window can time out while its app is busy (e.g. during a Space switch),
+    /// and dropping the window then would quit an app that still has windows.
+    private static func isApplication(_ element: AXUIElement) -> Bool {
+        var role: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success
+            && role as? String == kAXApplicationRole
     }
 
     private static func isDestroyed(_ windowElement: AXUIElement) -> Bool {
